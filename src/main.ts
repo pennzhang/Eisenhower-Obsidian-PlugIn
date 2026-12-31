@@ -15,6 +15,8 @@ import {
   QUAD_TAG_RE,
   getTaskDisplayText,
   parseTasksFromText,
+  canReorderTasks,
+  reorderTaskBlock,
   rewriteQuadrantInLine,
   rewriteCheckboxInLine,
   mutateArchive,
@@ -254,41 +256,59 @@ export default class TaskMatrixPlugin extends Plugin {
   // any existing #tm/qN tag is stripped first, then the new tag (if any) is
   // inserted just before the trailing block ID — keeping `^task-id` last on
   // the line, which is where Obsidian expects it.
-  async setQuadrant(taskId: string, quadrant: Quadrant | null): Promise<void> {
-    if (quadrant !== null && !QUADRANTS.includes(quadrant)) return;
-    const task = this.tasks.get(taskId);
-    if (!task) return;
-    if (task.quadrant === quadrant) return;
+  async setQuadrant(taskId: string, quadrant: Quadrant | null, snapshot?: Task): Promise<boolean> {
+    if (quadrant !== null && !QUADRANTS.includes(quadrant)) return false;
+    const task = snapshot ?? this.tasks.get(taskId);
+    if (!task) return false;
+    if (task.quadrant === quadrant) return true;
     const file = this.app.vault.getAbstractFileByPath(task.file);
-    if (!(file instanceof TFile)) return;
+    if (!(file instanceof TFile)) return false;
 
     let conflict = false;
-    let newRawLine: string | null = null;
     try {
       await this.app.vault.process(file, (text) => {
         const lines = text.split('\n');
         const result = rewriteQuadrantInLine(lines[task.lineNumber], task.rawLine, quadrant);
         if (result.conflict) { conflict = true; return text; }
         lines[task.lineNumber] = result.line as string;
-        newRawLine = result.line as string;
         return lines.join('\n');
       });
     } catch (err) {
       new Notice(`Failed to update placement — ${errMessage(err)}`);
-      return;
+      return false;
     }
 
     if (conflict) {
       new Notice('File changed underneath — rescanning.');
       await this.refreshFile(file);
-      return;
+      return false;
     }
 
-    task.quadrant = quadrant;
-    task.tags = task.tags.filter((t) => !QUAD_TAG_RE.test(t));
-    if (quadrant !== null) task.tags.push('tm/' + quadrant);
-    if (newRawLine !== null) task.rawLine = newRawLine;
-    this.notify();
+    await this.refreshFile(file);
+    return true;
+  }
+
+  async reorderTask(source: Task, target: Task, position: 'before' | 'after'): Promise<void> {
+    if (!canReorderTasks(source, target)) {
+      new Notice('Reorder within the same file, heading, and list group.');
+      return;
+    }
+    const file = this.app.vault.getAbstractFileByPath(source.file);
+    if (!(file instanceof TFile)) return;
+    let conflict = false;
+    try {
+      await this.app.vault.process(file, (text) => {
+        const result = reorderTaskBlock(text, source, target, position, this.settings.detectionMode);
+        conflict = result.conflict || result.invalid;
+        return result.text;
+      });
+    } catch (err) {
+      new Notice(`Failed to reorder task — ${errMessage(err)}`);
+      return;
+    }
+    if (conflict) new Notice('File changed underneath — rescanning.');
+    // Reordering can change every following line-based ID and source link.
+    await this.refreshFile(file);
   }
 
   // ─── delete ───────────────────────────────────────────────────────────
@@ -496,6 +516,8 @@ class MatrixView extends ItemView {
   filterStatus: string = 'all';
   searchTerm: string = '';
   draggingId: string | null = null;
+  draggedTask: Task | null = null;
+  private cardTasks = new WeakMap<HTMLElement, Task>();
   // Pending-render flag: a notify() during an in-flight drag would empty
   // the matrix bodies and destroy the dragged card under the user's
   // pointer. Buffer the render until dragend. (Reviewer H2.)
@@ -739,13 +761,15 @@ class MatrixView extends ItemView {
     });
 
     // Drag and drop. Cards are draggable; quads and backlog are drop targets.
-    // Backlog is sorted by file/line and not manually orderable; within a quad,
-    // placement is a single markdown tag so order isn't tracked in v1.
+    // Same-area drops reorder sibling task blocks in their source markdown.
+    // Cross-area drops change placement and keep the source-file line order.
     this.registerDomEvent(root, 'dragstart', (e) => {
       const target = e.target as HTMLElement;
       const card = target.closest<HTMLElement>('.task');
-      if (!card) return;
-      this.draggingId = card.dataset.id as string;
+      if (!card || !card.draggable) return;
+      this.draggedTask = this.cardTasks.get(card) ?? null;
+      if (!this.draggedTask) return;
+      this.draggingId = this.draggedTask.id;
       card.classList.add('is-dragging');
       if (e.dataTransfer) {
         e.dataTransfer.effectAllowed = 'move';
@@ -755,9 +779,9 @@ class MatrixView extends ItemView {
 
     this.registerDomEvent(root, 'dragend', () => {
       for (const el of Array.from(root.querySelectorAll('.task.is-dragging'))) el.classList.remove('is-dragging');
-      for (const el of Array.from(root.querySelectorAll('.is-drop'))) el.classList.remove('is-drop');
-      for (const el of Array.from(root.querySelectorAll('.drop-line'))) el.remove();
+      this.clearDropFeedback();
       this.draggingId = null;
+      this.draggedTask = null;
       // Flush any render that arrived during the drag. (Reviewer H2.)
       if (this.pendingRender) {
         this.pendingRender = false;
@@ -769,41 +793,64 @@ class MatrixView extends ItemView {
       this.registerDomEvent(target, 'dragenter', (e) => {
         if (!this.draggingId) return;
         e.preventDefault();
-        const host = target.closest('.quad') || target.closest('.backlog');
-        if (host) host.classList.add('is-drop');
       });
       this.registerDomEvent(target, 'dragleave', (e) => {
         if (target.contains(e.relatedTarget as Node)) return;
-        const host = target.closest('.quad') || target.closest('.backlog');
-        if (host) host.classList.remove('is-drop');
-        for (const el of Array.from(target.querySelectorAll(':scope > .drop-line'))) el.remove();
+        this.clearDropFeedback();
       });
       this.registerDomEvent(target, 'dragover', (e) => {
-        if (!this.draggingId) return;
+        if (!this.draggedTask) return;
         e.preventDefault();
-        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-        // Within-quadrant order isn't a thing in v1, so we only highlight the
-        // host (.is-drop on the quad/backlog) — no insertion line, since the
-        // drop position would be a lie about where the card lands.
+        this.clearDropFeedback();
+        const quadrant = target.dataset.drop === 'backlog' ? null : target.dataset.drop as Quadrant;
+        const sameArea = this.draggedTask.quadrant === quadrant;
+        const placement = sameArea ? this.getReorderPlacement(target, e.clientY) : null;
+        const allowed = !sameArea || placement !== null;
+        if (e.dataTransfer) e.dataTransfer.dropEffect = allowed ? 'move' : 'none';
+        const host = target.closest('.quad') || target.closest('.backlog');
+        if (allowed) host?.classList.add('is-drop');
+        if (placement) placement.card.classList.add(`is-drop-${placement.position}`);
       });
       this.registerDomEvent(target, 'drop', async (e) => {
-        if (!this.draggingId) return;
+        if (!this.draggedTask) return;
         e.preventDefault();
-        const draggingId = this.draggingId;
+        const source = this.draggedTask;
+        const quadrant = target.dataset.drop === 'backlog' ? null : target.dataset.drop as Quadrant;
+        const placement = source.quadrant === quadrant ? this.getReorderPlacement(target, e.clientY) : null;
         // Clear immediately so a fast release-and-redrag can't reuse the
         // stale ID before dragend fires (which is unreliable across browsers).
         this.draggingId = null;
-        const dropZone = target.dataset.drop;
-        if (dropZone === 'backlog') {
-          await this.plugin.setQuadrant(draggingId, null);
-          new Notice('Returned to backlog.');
+        this.draggedTask = null;
+        this.clearDropFeedback();
+        if (source.quadrant !== quadrant) {
+          const moved = await this.plugin.setQuadrant(source.id, quadrant, source);
+          if (moved && quadrant === null) new Notice('Returned to backlog.');
+        } else if (placement) {
+          await this.plugin.reorderTask(source, placement.task, placement.position);
         } else {
-          // Within-quadrant ordering isn't tracked in v1 (placement is a
-          // single tag in markdown); the drop zone is the only signal we use.
-          await this.plugin.setQuadrant(draggingId, dropZone as Quadrant);
+          new Notice('Reorder within the same file, heading, and list group.');
         }
+        this.pendingRender = false;
+        this.render();
       });
     }
+  }
+
+  clearDropFeedback(): void {
+    for (const el of Array.from(this.contentEl.querySelectorAll('.is-drop, .is-drop-before, .is-drop-after'))) {
+      el.classList.remove('is-drop', 'is-drop-before', 'is-drop-after');
+    }
+  }
+
+  getReorderPlacement(container: HTMLElement, y: number): { card: HTMLElement; task: Task; position: 'before' | 'after' } | null {
+    if (!this.draggedTask) return null;
+    const cards = Array.from(container.querySelectorAll<HTMLElement>(':scope > .task:not(.is-dragging)'));
+    const card = cards.find(el => y <= el.getBoundingClientRect().bottom) ?? cards[cards.length - 1];
+    if (!card) return null;
+    const task = this.cardTasks.get(card);
+    if (!task || !canReorderTasks(this.draggedTask, task)) return null;
+    const rect = card.getBoundingClientRect();
+    return { card, task, position: y < rect.top + rect.height / 2 ? 'before' : 'after' };
   }
 
   // ─── render ─────────────────────────────────────────────────────────────
@@ -921,6 +968,9 @@ class MatrixView extends ItemView {
     el.dataset.status = task.status;
     el.draggable = true;
     el.tabIndex = 0;
+    // A line-based ID may be reused after an external edit during a drag.
+    // Keep the rendered fingerprint instead of looking it up again at drop.
+    this.cardTasks.set(el, { ...task, tags: [...task.tags] });
 
     // Status-cycle button.
     const check = el.createEl('button', {

@@ -31,6 +31,9 @@ A task is a markdown checkbox line tagged `#task`:
 - Open the matrix from the ribbon (**Open task matrix**) or the command palette.
 - Add a task with the **+** button in the Backlog panel, or the **Add task to backlog** command.
 - Drag cards between quadrants and the backlog; placement writes the `#tm/qN` tag.
+- Within any quadrant or the backlog, drag a task before or after another task from the same file, heading, and list group. An insertion line marks valid positions.
+- Reordering moves complete task blocks (including indented notes and subtasks) in the source Markdown; no ordering tags or separate state are added. Sibling tasks in other quadrants and intervening prose keep their relative order.
+- Across files, cards remain sorted by full source path; within a file, they follow source line order. Cross-quadrant moves keep that source order.
 - Click a card's checkbox to cycle status (Shift+click to cancel).
 - Cards hide the internal `#task` and `#tm/qN` tags; the tags remain in the source markdown.
 - Other tags, including Chinese and nested tags, appear only as rounded badges below the task text; double-click to edit them with the task.

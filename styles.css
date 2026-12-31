@@ -330,6 +330,7 @@
 
 /* ─── task card ───────────────────────────────────────────────────── */
 .task-matrix-root .task {
+  position: relative;
   display: grid;
   grid-template-columns: 18px 1fr auto;
   gap: 10px;
@@ -405,13 +406,19 @@
   border: 1px solid var(--border);
 }
 
-/* drop indicator line between cards */
-.task-matrix-root .drop-line {
+/* Insert markers do not occupy space or shift cards while dragging. */
+.task-matrix-root .task.is-drop-before::before,
+.task-matrix-root .task.is-drop-after::after {
+  content: '';
+  position: absolute;
+  left: 0; right: 0;
   height: 2px;
-  margin: -1px 4px;
   background: var(--accent);
   border-radius: 2px;
+  pointer-events: none;
 }
+.task-matrix-root .task.is-drop-before::before { top: -5px; }
+.task-matrix-root .task.is-drop-after::after { bottom: -5px; }
 
 /* ─── toasts ──────────────────────────────────────────────────────── */
 .task-matrix-root .toast-stack {

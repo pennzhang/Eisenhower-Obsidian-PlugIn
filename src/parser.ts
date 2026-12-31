@@ -64,6 +64,11 @@ export interface Task {
   // line number (from inserts/deletes elsewhere in the file) cannot
   // accidentally rewrite a different task line. (Reviewer H1.)
   rawLine: string;
+  sectionLineNumber: number;
+  parentLineNumber: number | null;
+  indent: number;
+  blockEndLine: number;
+  rawBlock: string;
 }
 
 export interface MutationResult {
@@ -95,6 +100,24 @@ export function getTaskDisplayText(raw: string, hideBusinessTags = false): strin
   return splitTaskText(raw, hideBusinessTags).text;
 }
 
+function indentation(line: string): number {
+  let width = 0;
+  for (const char of line.match(/^[ \t]*/)?.[0] ?? '') {
+    width += char === '\t' ? 4 - width % 4 : 1;
+  }
+  return width;
+}
+
+function taskBlockEnd(lines: string[], start: number, indent: number): number {
+  let end = start + 1;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    if (indentation(lines[i]) <= indent) break;
+    end = i + 1;
+  }
+  return end;
+}
+
 // ── parseTasksFromText ─────────────────────────────────────────────────────
 // Skips frontmatter and fenced code blocks; tag extraction also skips links
 // and inline code. %%comments%% and indented code blocks remain known gaps.
@@ -108,6 +131,9 @@ export function parseTasksFromText(
   let inFrontmatter = false;
   let inCodeFence = false;
   let fenceMarker = '';
+  let sectionLineNumber = -1;
+  const listParents: Array<{ lineNumber: number; indent: number }> = [];
+  const nestedSections = new Map<number, number>();
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -134,6 +160,25 @@ export function parseTasksFromText(
       }
       continue;
     }
+
+    if (!trimmed) continue;
+    const indent = indentation(line);
+    while (listParents.length && listParents[listParents.length - 1].indent >= indent) listParents.pop();
+    const parentLineNumber = listParents.length ? listParents[listParents.length - 1].lineNumber : null;
+    const previous = lines[i - 1] ?? '';
+    const setext = /^ {0,3}(?:=+|-+)\s*$/.test(line)
+      && previous.trim() !== '' && !/^\s*(?:[-*+]|\d+[.)])\s+/.test(previous);
+    if (/^ {0,3}#{1,6}(?:\s|$)/.test(line) || setext) {
+      const headingLine = setext ? i - 1 : i;
+      if (parentLineNumber === null) {
+        sectionLineNumber = headingLine;
+        nestedSections.clear();
+      } else {
+        nestedSections.set(parentLineNumber, headingLine);
+      }
+      continue;
+    }
+    if (/^[ \t]*(?:[-*+]|\d+[.)])\s+/.test(line)) listParents.push({ lineNumber: i, indent });
 
     const match = line.match(TASK_LINE_RE);
     if (!match) continue;
@@ -162,6 +207,7 @@ export function parseTasksFromText(
     }
 
     const id = blockId ? `b:${blockId}` : `l:${filePath}:${i}`;
+    const blockEndLine = taskBlockEnd(lines, i, indent);
 
     tasks.push({
       id,
@@ -174,9 +220,73 @@ export function parseTasksFromText(
       blockId,
       checkChar,
       rawLine: line,
+      sectionLineNumber: parentLineNumber === null ? sectionLineNumber : nestedSections.get(parentLineNumber) ?? sectionLineNumber,
+      parentLineNumber,
+      indent,
+      blockEndLine,
+      rawBlock: lines.slice(i, blockEndLine).join('\n'),
     });
   }
   return tasks;
+}
+
+export function canReorderTasks(source: Task, target: Task): boolean {
+  return source.file === target.file && source.quadrant === target.quadrant
+    && source.lineNumber !== target.lineNumber && source.indent === target.indent
+    && source.sectionLineNumber === target.sectionLineNumber
+    && source.parentLineNumber === target.parentLineNumber;
+}
+
+export interface TaskOrderResult {
+  text: string;
+  conflict: boolean;
+  invalid: boolean;
+}
+
+// Reorder only sibling slots in this area. The text between them, tasks in
+// other quadrants, blank separators and final newline stay where they were.
+// Each slot carries a complete task block, including nested items and notes.
+export function reorderTaskBlock(
+  text: string,
+  source: Task,
+  target: Task,
+  position: 'before' | 'after',
+  detectionMode: DetectionMode = 'tag',
+): TaskOrderResult {
+  if (!canReorderTasks(source, target) || !['before', 'after'].includes(position)) {
+    return { text, conflict: false, invalid: true };
+  }
+  const tasks = parseTasksFromText(source.file, text, detectionMode);
+  const currentSource = tasks.find(t => t.lineNumber === source.lineNumber);
+  const currentTarget = tasks.find(t => t.lineNumber === target.lineNumber);
+  if (!currentSource || !currentTarget || currentSource.rawBlock !== source.rawBlock
+    || currentTarget.rawBlock !== target.rawBlock || !canReorderTasks(currentSource, currentTarget)) {
+    return { text, conflict: true, invalid: false };
+  }
+  const first = Math.min(source.lineNumber, target.lineNumber);
+  const last = Math.max(source.lineNumber, target.lineNumber);
+  const slots = tasks.filter(t => t.lineNumber >= first && t.lineNumber <= last
+    && t.quadrant === source.quadrant && t.indent === source.indent
+    && t.sectionLineNumber === currentSource.sectionLineNumber
+    && t.parentLineNumber === currentSource.parentLineNumber);
+  const ordered = slots.filter(t => t.lineNumber !== source.lineNumber);
+  const anchor = ordered.findIndex(t => t.lineNumber === target.lineNumber);
+  ordered.splice(anchor + (position === 'after' ? 1 : 0), 0, currentSource);
+
+  const lines = text.split('\n');
+  const offsets: number[] = [];
+  let offset = 0;
+  for (const line of lines) { offsets.push(offset); offset += line.length + 1; }
+  let cursor = 0;
+  let updated = '';
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i];
+    const lastLine = slot.blockEndLine - 1;
+    const end = offsets[lastLine] + lines[lastLine].replace(/\r$/, '').length;
+    updated += text.slice(cursor, offsets[slot.lineNumber]) + ordered[i].rawBlock.replace(/\r$/, '');
+    cursor = end;
+  }
+  return { text: updated + text.slice(cursor), conflict: false, invalid: false };
 }
 
 // ── rewriteQuadrantInLine ──────────────────────────────────────────────────
