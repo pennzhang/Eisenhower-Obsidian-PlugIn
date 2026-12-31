@@ -8,6 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  getTaskDisplayText,
   parseTasksFromText,
   rewriteCheckboxInLine,
   rewriteQuadrantInLine,
@@ -328,4 +329,119 @@ test('mutateTaskText: preserves leading indentation', () => {
   const r = mutateTaskText(line, line, 'edited #task');
   assert.equal(r.conflict, false);
   assert.equal(r.line, '  - [x] edited #task');
+});
+
+test('task display: hides only exact internal tags without joining words', () => {
+  const cases = [
+    ['整理简历 #task #tm/q1', '整理简历'],
+    ['#task Plan #tm/q2 the next step #work', 'Plan the next step #work'],
+    ['Done #tm/q3 #task', 'Done'],
+    ['Delete #task #tm/q4', 'Delete'],
+    ['Keep #tasks #task/work #tm/q1-extra #tm/q2/sub #tm/q10 #tm/q5 #工作',
+      'Keep #tasks #task/work #tm/q1-extra #tm/q2/sub #tm/q10 #tm/q5 #工作'],
+    ['Keep  spacing #task #tm/q1', 'Keep  spacing'],
+    ['#task #tm/q1', ''],
+  ];
+  for (const [raw, expected] of cases) {
+    assert.equal(getTaskDisplayText(raw), expected);
+  }
+});
+
+test('task display: keeps internal-tag text inside links and inline code', () => {
+  const raw = 'Read [[Guide#task|#tm/q1]] and `#task` or ``#tm/q2`` #task #tm/q3';
+  assert.equal(getTaskDisplayText(raw),
+    'Read [[Guide#task|#tm/q1]] and `#task` or ``#tm/q2``');
+});
+
+test('mutateTaskText: editing visible text keeps task identity, status and placement', () => {
+  const line = '  - [/] old text #task #tm/q2 ^task-keep';
+  const r = mutateTaskText(line, line, '新任务 #work');
+  assert.equal(r.conflict, false);
+  assert.equal(r.line, '  - [/] 新任务 #work #task #tm/q2 ^task-keep');
+  const [task] = parseTasksFromText('a.md', r.line as string);
+  assert.equal(task.id, 'b:task-keep');
+  assert.equal(task.status, 'in_progress');
+  assert.equal(task.quadrant, 'q2');
+});
+
+test('mutateTaskText: editing a backlog task does not add a quadrant', () => {
+  const line = '- [ ] old #task ^task-backlog';
+  const r = mutateTaskText(line, line, 'new #personal');
+  assert.equal(r.line, '- [ ] new #personal #task ^task-backlog');
+  assert.equal(parseTasksFromText('a.md', r.line as string)[0].quadrant, null);
+});
+
+test('mutateTaskText: open-mode tasks keep their placement without gaining #task', () => {
+  const line = '- [x] old #tm/q3';
+  const r = mutateTaskText(line, line, 'new');
+  assert.equal(r.line, '- [x] new #tm/q3');
+  const [task] = parseTasksFromText('a.md', r.line as string, 'open');
+  assert.equal(task.quadrant, 'q3');
+  assert.deepEqual(task.tags, ['tm/q3']);
+});
+
+test('mutateTaskText: typing hidden tags cannot override the source placement', () => {
+  const line = '- [ ] old #task #tm/q1';
+  const r = mutateTaskText(line, line, 'new #task #tm/q4');
+  assert.equal(r.line, '- [ ] new #task #tm/q1');
+});
+
+test('mutateTaskText: preserves task subtags as ordinary editable text', () => {
+  const line = '- [ ] old #task/work #tm/q4';
+  const r = mutateTaskText(line, line, 'new #task/work');
+  assert.equal(r.line, '- [ ] new #task/work #tm/q4');
+  assert.equal(parseTasksFromText('a.md', r.line as string)[0].quadrant, 'q4');
+});
+
+test('mutateTaskText: rejects edits containing only hidden tags', () => {
+  const line = '- [ ] old #task #tm/q1';
+  const r = mutateTaskText(line, line, '#task #tm/q4');
+  assert.equal(r.conflict, false);
+  assert.equal(r.line, null);
+});
+
+test('card text: removes English and Chinese tags while keeping words separated', () => {
+  const raw = '#task 整理 #工作 简历 #project/job #项目/求职 #tm/q1';
+  assert.equal(getTaskDisplayText(raw, true), '整理 简历');
+});
+
+test('parser: extracts whole Unicode tags for card badges', () => {
+  const [task] = parseTasksFromText('a.md', '- [ ] 整理 #task #work #工作 #项目/求职 #work项目 #2026计划 #tm/q2');
+  assert.deepEqual(task.tags, ['task', 'work', '工作', '项目/求职', 'work项目', '2026计划', 'tm/q2']);
+  assert.equal(task.quadrant, 'q2');
+});
+
+test('card text: keeps code, links, URLs, escaped hashes and numeric text intact', () => {
+  const raw = 'Read [[Guide#工作|说明]] [guide](https://example.com/#work) https://example.com/#工作 `#work #工作` \\#工作 #123 #work #工作 #task';
+  assert.equal(getTaskDisplayText(raw, true),
+    'Read [[Guide#工作|说明]] [guide](https://example.com/#work) https://example.com/#工作 `#work #工作` \\#工作 #123');
+  const [task] = parseTasksFromText('a.md', '- [ ] ' + raw);
+  assert.deepEqual(task.tags, ['work', '工作', 'task']);
+});
+
+test('inline edit: keeps business tags editable and preserves internal metadata', () => {
+  const original = '- [/] 整理 #work #工作 #task #tm/q2 ^task-tags';
+  const [task] = parseTasksFromText('a.md', original);
+  assert.equal(getTaskDisplayText(task.text), '整理 #work #工作');
+  const result = mutateTaskText(original, original, '整理简历 #career #求职/简历');
+  assert.equal(result.line, '- [/] 整理简历 #career #求职/简历 #task #tm/q2 ^task-tags');
+  const [updated] = parseTasksFromText('a.md', result.line as string);
+  assert.deepEqual(updated.tags, ['career', '求职/简历', 'task', 'tm/q2']);
+  assert.equal(getTaskDisplayText(updated.text, true), '整理简历');
+  assert.equal(updated.quadrant, 'q2');
+  assert.equal(updated.id, 'b:task-tags');
+});
+
+test('Unicode tag boundaries: internal-looking business tags stay intact', () => {
+  const raw = '整理 #task项目 #tm/q1项目 #task';
+  assert.equal(getTaskDisplayText(raw), '整理 #task项目 #tm/q1项目');
+  const [task] = parseTasksFromText('a.md', '- [ ] ' + raw);
+  assert.equal(task.quadrant, null);
+  assert.equal(parseTasksFromText('a.md', '- [ ] 整理 #task项目').length, 0);
+  assert.equal(parseTasksFromText('a.md', '- [ ] 整理 #task/工作').length, 1);
+  const line = '- [ ] ' + raw + ' #tm/q2';
+  assert.equal(rewriteQuadrantInLine(line, line, 'q3').line,
+    '- [ ] 整理 #task项目 #tm/q1项目 #task #tm/q3');
+  assert.equal(mutateArchive(line, line).line,
+    '- [ ] 整理 #task项目 #tm/q1项目 #task #tm/archived');
 });

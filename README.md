@@ -32,8 +32,13 @@ A task is a markdown checkbox line tagged `#task`:
 - Add a task with the **+** button in the Backlog panel, or the **Add task to backlog** command.
 - Drag cards between quadrants and the backlog; placement writes the `#tm/qN` tag.
 - Click a card's checkbox to cycle status (Shift+click to cancel).
-- Click the file icon on a card to jump to the source line.
-- Filter by status or search text from the toolbar; **Rescan** re-indexes the vault.
+- Cards hide the internal `#task` and `#tm/qN` tags; the tags remain in the source markdown.
+- Other tags, including Chinese and nested tags, appear only as rounded badges below the task text; double-click to edit them with the task.
+- Right-click a card to see its source path; choose **Open source: …** to open the note at the task's line.
+- Double-click task text to edit it; hidden tags and the block ID are preserved automatically.
+- The backlog shows a compact task list, with source paths available from the same right-click menu.
+- Status filters, text search, and **Rescan** share a compact toolbar; controls wrap when the pane is narrow.
+- Each quadrant's header describes urgency and importance; the matrix omits duplicate axis labels.
 
 Writes are atomic and conflict-checked: if a file changed underneath an action
 (another editor, a sync backend), TaskMatrix bails out without clobbering and

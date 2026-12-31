@@ -7,12 +7,13 @@
 // (or any external tool) can manipulate tasks via standard file edits and
 // the matrix updates automatically through vault.on('modify').
 
-import { App, ItemView, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
+import { App, ItemView, Menu, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
 import {
   STATUS_TO_CHAR,
   STATUS_CYCLE,
   QUADRANTS,
   QUAD_TAG_RE,
+  getTaskDisplayText,
   parseTasksFromText,
   rewriteQuadrantInLine,
   rewriteCheckboxInLine,
@@ -70,7 +71,6 @@ function svgPath(svg: SVGElement, d: string): void {
 }
 
 const ICON_SEARCH = 'M10 4a6 6 0 1 0 3.79 10.66l4.27 4.28 1.42-1.41-4.28-4.27A6 6 0 0 0 10 4zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8z';
-const ICON_FILE = 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zm0 7V3.5L19.5 9z';
 
 export default class TaskMatrixPlugin extends Plugin {
   tasks: Map<string, Task> = new Map();   // id → task record (includes quadrant)
@@ -83,7 +83,7 @@ export default class TaskMatrixPlugin extends Plugin {
     this.registerView(VIEW_TYPE, (leaf) => new MatrixView(leaf, this));
     this.addSettingTab(new TaskMatrixSettingTab(this.app, this));
 
-    this.addRibbonIcon('layout-grid', 'Open task matrix', () => this.activateView());
+    this.addRibbonIcon('list-todo', 'Open task matrix', () => this.activateView());
 
     this.addCommand({
       id: 'open',
@@ -508,7 +508,7 @@ class MatrixView extends ItemView {
 
   getViewType(): string { return VIEW_TYPE; }
   getDisplayText(): string { return 'Task matrix'; }
-  getIcon(): string { return 'layout-grid'; }
+  getIcon(): string { return 'list-todo'; }
 
   async onOpen(): Promise<void> {
     this.plugin.registerMatrixView(this);
@@ -530,13 +530,6 @@ class MatrixView extends ItemView {
 
     // Toolbar.
     const toolbar = appEl.createEl('header', { cls: 'tm-toolbar' });
-    const search = toolbar.createDiv({ cls: 'search' });
-    appendSvg(search, 'ico-sm', (svg) => svgPath(svg, ICON_SEARCH));
-    search.createEl('input', {
-      cls: 'tm-search',
-      attr: { type: 'search', placeholder: 'Filter tasks…', autocomplete: 'off', 'aria-label': 'Filter tasks' },
-    });
-
     const filterBar = toolbar.createDiv({ cls: 'filter-bar' });
     const FILTERS: Array<{ key: string; label: string }> = [
       { key: 'all', label: 'All' },
@@ -552,7 +545,13 @@ class MatrixView extends ItemView {
       });
     }
 
-    toolbar.createDiv({ cls: 'tm-toolbar-spacer' });
+    const search = toolbar.createDiv({ cls: 'search' });
+    appendSvg(search, 'ico-sm', (svg) => svgPath(svg, ICON_SEARCH));
+    search.createEl('input', {
+      cls: 'tm-search',
+      attr: { type: 'search', placeholder: 'Filter tasks…', autocomplete: 'off', 'aria-label': 'Filter tasks' },
+    });
+
     toolbar.createEl('button', {
       cls: 'btn btn-ghost btn-sm tm-rescan',
       text: 'Rescan',
@@ -562,15 +561,6 @@ class MatrixView extends ItemView {
     // Workspace: matrix + backlog.
     const workspace = appEl.createEl('section', { cls: 'workspace' });
     const matrix = workspace.createDiv({ cls: 'matrix', attr: { 'aria-label': 'Eisenhower Matrix' } });
-
-    // Axes are direct grid children of .matrix (explicitly placed via CSS),
-    // so no wrapper / display:contents is needed.
-    const axisX = matrix.createDiv({ cls: 'axis-x' });
-    axisX.createEl('span', { text: 'Urgent' });
-    axisX.createEl('span', { text: 'Not urgent' });
-    const axisY = matrix.createDiv({ cls: 'axis-y' });
-    axisY.createEl('span', { text: 'Important' });
-    axisY.createEl('span', { text: 'Not important' });
 
     const grid = matrix.createDiv({ cls: 'matrix-grid' });
     for (const q of QUAD_DEFS) {
@@ -699,19 +689,42 @@ class MatrixView extends ItemView {
       ).open();
     });
 
-    // Open source file (jumps to the task's line).
-    this.registerDomEvent(root, 'click', (e) => {
+    // Source paths are available on demand instead of taking up card space.
+    this.registerDomEvent(root, 'contextmenu', (e) => {
       const target = e.target as HTMLElement;
-      const link = target.closest<HTMLElement>('[data-action="open-file"]');
-      if (!link) return;
+      // Keep the native text-editing menu while an inline editor is open.
+      if (target.closest('textarea, input, [contenteditable="true"]')) return;
+      const card = target.closest<HTMLElement>('.task');
+      if (!card) return;
+      const id = card.dataset.id as string;
+      const task = this.plugin.tasks.get(id);
+      if (!task) return;
       e.preventDefault();
-      const path = link.dataset.path as string;
-      const lineStr = link.dataset.line;
-      const file = this.plugin.app.vault.getAbstractFileByPath(path);
-      if (!(file instanceof TFile)) return;
-      const leaf = this.plugin.app.workspace.getLeaf(false);
-      const eState = lineStr ? { line: Number(lineStr), col: 0 } : undefined;
-      void leaf.openFile(file, eState ? { eState } : undefined);
+      e.stopPropagation();
+      const menu = new Menu();
+      menu.addItem((item) => item
+        .setTitle(`Open source: ${task.file}`)
+        .setIcon('file-text')
+        .onClick(async () => {
+          // Re-read the task in case the vault changed while the menu was open.
+          const current = this.plugin.tasks.get(id);
+          if (!current) {
+            new Notice('Task is no longer available.');
+            return;
+          }
+          const file = this.plugin.app.vault.getAbstractFileByPath(current.file);
+          if (!(file instanceof TFile)) {
+            new Notice('Source file is no longer available.');
+            return;
+          }
+          try {
+            const leaf = this.plugin.app.workspace.getLeaf(false);
+            await leaf.openFile(file, { eState: { line: current.lineNumber, col: 0 } });
+          } catch (err) {
+            new Notice(`Failed to open source — ${errMessage(err)}`);
+          }
+        }));
+      menu.showAtMouseEvent(e);
     });
 
     // Double-click a card's text to edit it inline.
@@ -726,7 +739,7 @@ class MatrixView extends ItemView {
     });
 
     // Drag and drop. Cards are draggable; quads and backlog are drop targets.
-    // Backlog is grouped by file and not manually orderable; within a quad,
+    // Backlog is sorted by file/line and not manually orderable; within a quad,
     // placement is a single markdown tag so order isn't tracked in v1.
     this.registerDomEvent(root, 'dragstart', (e) => {
       const target = e.target as HTMLElement;
@@ -836,7 +849,7 @@ class MatrixView extends ItemView {
       count.textContent = String(buckets[q].length);
     }
 
-    // Backlog (grouped by file).
+    // Backlog uses the same compact cards as the quadrants.
     const backlogBody = root.querySelector('[data-drop="backlog"]') as HTMLElement;
     const backlogCount = root.querySelector('[data-count="backlog"]') as HTMLElement;
     backlogBody.empty();
@@ -859,19 +872,7 @@ class MatrixView extends ItemView {
         empty.textContent = 'Backlog is empty.';
       }
     } else {
-      const groups = new Map<string, Task[]>();
-      for (const t of backlog) {
-        if (!groups.has(t.file)) groups.set(t.file, []);
-        (groups.get(t.file) as Task[]).push(t);
-      }
-      for (const [file, items] of groups) {
-        const group = backlogBody.createDiv({ cls: 'file-group' });
-        const head = group.createDiv({ cls: 'file-group-head' });
-        appendSvg(head, 'ico-sm', (svg) => svgPath(svg, ICON_FILE));
-        head.createEl('span', { cls: 'file-name', text: file });
-        head.createEl('span', { cls: 'count', text: String(items.length) });
-        for (const t of items) group.appendChild(this.buildCard(t));
-      }
+      for (const task of backlog) backlogBody.appendChild(this.buildCard(task));
     }
   }
 
@@ -884,7 +885,7 @@ class MatrixView extends ItemView {
     if (!task) return;
     if (textEl.querySelector('textarea')) return; // already editing
 
-    const original = task.text;
+    const original = getTaskDisplayText(task.text);
     textEl.empty();
     const textarea = textEl.createEl('textarea', { cls: 'tm-edit-textarea' });
     textarea.value = original;
@@ -936,30 +937,14 @@ class MatrixView extends ItemView {
 
     // User content is always emitted via textContent / text nodes.
     const textEl = body.createDiv({ cls: 'task-text' });
-    textEl.appendChild(renderText(task.text));
+    textEl.appendChild(renderText(getTaskDisplayText(task.text, true)));
 
-    const meta = body.createDiv({ cls: 'task-meta' });
-    const link = meta.createEl('a', {
-      cls: 'task-source',
-      attr: { href: '#', 'data-action': 'open-file', title: 'Open in Obsidian' },
-    });
-    appendSvg(link, '', (svg) => svgPath(svg, ICON_FILE));
-    const sourceName = link.createEl('span', { cls: 'task-source-name' });
-
-    link.dataset.path = task.file;
-    link.dataset.line = String(task.lineNumber);
-    // Anchors are natively draggable as URLs and would compete with the
-    // task-card drag, especially on WebKit. (Reviewer M3.)
-    link.draggable = false;
-    sourceName.textContent = task.file;
-
-    for (const tag of task.tags) {
-      // Hide the bookkeeping tags: `task` itself (it's the detection signal,
-      // shown on every card and adds no info) and `tm/qN` (the quadrant is
-      // already conveyed by which column the card lives in).
-      if (tag === 'task') continue;
-      if (QUAD_TAG_RE.test(tag)) continue;
-      meta.createEl('span', { cls: 'task-tag', text: '#' + tag });
+    const visibleTags = [...new Set(task.tags.filter((tag) => tag !== 'task' && !QUAD_TAG_RE.test(tag)))];
+    if (visibleTags.length) {
+      const meta = body.createDiv({ cls: 'task-meta' });
+      for (const tag of visibleTags) {
+        meta.createEl('span', { cls: 'task-tag', text: '#' + tag });
+      }
     }
 
     // Per-card actions: archive (keeps the line, adds #tm/archived) and
@@ -997,8 +982,8 @@ class MatrixView extends ItemView {
 }
 
 // Render task body text into a DocumentFragment so user-vault content is
-// always emitted via textContent (no innerHTML path). [[wikilinks]] and
-// #hashtags become styled spans; everything else is a text node.
+// always emitted via textContent (no innerHTML path). [[wikilinks]] become
+// styled spans; everything else is a text node. Tags live below the body.
 function renderText(raw: string): DocumentFragment {
   const frag = activeDocument.createDocumentFragment();
   let buf = '';
@@ -1024,17 +1009,6 @@ function renderText(raw: string): DocumentFragment {
         i = end + 2;
         continue;
       }
-    }
-    if (raw[i] === '#' && /[A-Za-z]/.test(raw[i + 1] || '')) {
-      let j = i + 1;
-      while (j < raw.length && /[A-Za-z0-9_/-]/.test(raw[j])) j++;
-      flush();
-      const span = activeDocument.createElement('span');
-      span.className = 'hashtag';
-      span.textContent = raw.slice(i, j);
-      frag.appendChild(span);
-      i = j;
-      continue;
     }
     buf += raw[i];
     i++;

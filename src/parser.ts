@@ -38,13 +38,11 @@ export const QUADRANTS: Quadrant[] = ['q1', 'q2', 'q3', 'q4'];
 export const QUAD_TAG_RE = /^tm\/(q[1-4])$/;
 // Match a `#tm/qN` tag in a line (with leading whitespace) so we can strip it
 // when reassigning. The negative lookahead prevents matching `#tm/q1foo` etc.
-export const QUAD_TAG_INLINE_RE = /\s*#tm\/q[1-4](?![A-Za-z0-9_/-])/g;
+export const QUAD_TAG_INLINE_RE = /\s*#tm\/q[1-4](?![\p{L}\p{M}\p{N}_/-])/gu;
 // Same idea for the `#tm/archived` tag — lookahead-only (mobile-safe).
-export const ARCHIVED_TAG_INLINE_RE = /\s*#tm\/archived(?![A-Za-z0-9_/-])/g;
+export const ARCHIVED_TAG_INLINE_RE = /\s*#tm\/archived(?![\p{L}\p{M}\p{N}_/-])/gu;
 
 const TASK_LINE_RE = /^(\s*)([-*+])\s+\[([ xX/-])\]\s+(.+?)\s*$/;
-const HAS_TASK_TAG_RE = /(?:#task(?![A-Za-z0-9_-])|#task\/)/;
-const TAG_RE = /#([A-Za-z][A-Za-z0-9_/-]*)/g;
 // Obsidian accepts block IDs with letters/digits/dash/underscore, after any
 // run of whitespace. (Reviewer L1: previous regex required exactly one space
 // and rejected underscores.)
@@ -73,10 +71,33 @@ export interface MutationResult {
   conflict: boolean;
 }
 
+// Cards hide all tags in their body; editors hide only internal metadata.
+// Use the same Unicode-aware tokens for extraction and display, keeping links,
+// code, URLs and escaped hashes intact rather than turning their text into tags.
+function splitTaskText(raw: string, hideBusinessTags = false): { text: string; tags: string[]; internalTags: string[] } {
+  const tags: string[] = [];
+  const internalTags: string[] = [];
+  const text = raw.replace(
+    /\[\[[^\r\n]*?\]\]|(`+)[^\r\n]*?\1|\[[^\]\r\n]*\]\([^\)\r\n]*\)|(?:https?|obsidian):\/\/[^\s<>]+|\\.|[ \t]*#([\p{L}\p{N}_-][\p{L}\p{M}\p{N}_/-]*)/gu,
+    (token: string, _ticks: string | undefined, tag: string | undefined) => {
+      // Pure numbers such as #123 are ordinary text in Obsidian.
+      if (tag === undefined || !/[\p{L}_-]/u.test(tag)) return token;
+      tags.push(tag);
+      const internal = tag === 'task' || QUAD_TAG_RE.test(tag);
+      if (internal) internalTags.push('#' + tag);
+      return internal || hideBusinessTags ? '' : token;
+    },
+  ).trim();
+  return { text, tags, internalTags };
+}
+
+export function getTaskDisplayText(raw: string, hideBusinessTags = false): string {
+  return splitTaskText(raw, hideBusinessTags).text;
+}
+
 // ── parseTasksFromText ─────────────────────────────────────────────────────
-// Naive OFM-aware: skips frontmatter and fenced code blocks. Inline code
-// spans, %%comments%%, wikilink-target #task occurrences, indented code
-// blocks — known Phase-2 gaps per the spec, intentionally not handled here.
+// Skips frontmatter and fenced code blocks; tag extraction also skips links
+// and inline code. %%comments%% and indented code blocks remain known gaps.
 export function parseTasksFromText(
   filePath: string,
   text: string,
@@ -119,20 +140,15 @@ export function parseTasksFromText(
     const checkChar = match[3];
     const body = match[4];
 
-    // Detection: in 'open' mode any checkbox line qualifies; in 'tag' mode
-    // (default) it must carry #task. The line already matched a checkbox.
-    if (detectionMode !== 'open' && !HAS_TASK_TAG_RE.test(body)) continue;
-
     const blockMatch = body.match(BLOCK_ID_RE);
     const blockId = blockMatch ? blockMatch[1] : null;
     const textBody = blockMatch ? body.slice(0, body.length - blockMatch[0].length) : body;
 
     const status: TaskStatus = CHAR_TO_STATUS[checkChar] || 'pending';
 
-    const tags: string[] = [];
-    const tagRe = new RegExp(TAG_RE.source, 'g'); // fresh state per call
-    let m: RegExpExecArray | null;
-    while ((m = tagRe.exec(textBody)) !== null) tags.push(m[1]);
+    const { tags } = splitTaskText(textBody);
+    // In open mode any checkbox qualifies; otherwise require a real #task tag.
+    if (detectionMode !== 'open' && !tags.some((tag) => tag === 'task' || tag.startsWith('task/'))) continue;
 
     // Archive opt-out: lines tagged #tm/archived stay in the markdown but
     // drop out of the matrix and backlog. Bring one back by deleting the
@@ -181,7 +197,7 @@ export function rewriteQuadrantInLine(
   if (line !== expectedRawLine) return { line, conflict: true };
 
   if (!/^\s*[-*+]\s+\[[ xX/-]\]\s+/.test(line)) return { line, conflict: true };
-  if (!HAS_TASK_TAG_RE.test(line)) return { line, conflict: true };
+  if (!splitTaskText(line).tags.some((tag) => tag === 'task' || tag.startsWith('task/'))) return { line, conflict: true };
 
   let updated = line.replace(QUAD_TAG_INLINE_RE, '');
 
@@ -250,9 +266,9 @@ export function mutateArchive(
 // checkbox prefix and the trailing block ID. Any block ID the user typed into
 // the new text is stripped (the source owns `^task-…`); newlines collapse to
 // spaces; empty text is rejected (returns line=null, conflict=false — nothing
-// to write, but not a conflict). Tags (#task, #tm/qN, …) live in the body and
-// ride along — they're re-derived on the next parse. Conflict-checked on
-// identity like the other mutators. (Reviewer H1.)
+// to write, but not a conflict). Hidden #task / #tm/qN tags are preserved from
+// the source, so editing visible text cannot remove detection or placement.
+// Other tags remain editable. Conflict-checked like the other mutators.
 export function mutateTaskText(
   line: string | null | undefined,
   expectedRawLine: string,
@@ -263,7 +279,7 @@ export function mutateTaskText(
 
   const cleaned = String(newText).replace(/\r\n|\r|\n/g, ' ').trim();
   if (!cleaned) return { line: null, conflict: false };
-  const userStripped = cleaned.replace(/\s+\^[a-zA-Z0-9_-]+\s*$/, '').trim();
+  const userStripped = getTaskDisplayText(cleaned.replace(/\s+\^[a-zA-Z0-9_-]+\s*$/, ''));
   if (!userStripped) return { line: null, conflict: false };
 
   let prefix: string;
@@ -285,5 +301,7 @@ export function mutateTaskText(
   }
   const tail = rest.match(/(\s+\^[a-zA-Z0-9_-]+)\s*$/);
   const blockSuffix = tail ? tail[1] : '';
-  return { line: prefix + userStripped + blockSuffix, conflict: false };
+  const { internalTags } = splitTaskText(tail ? rest.slice(0, -tail[0].length) : rest);
+  const tagSuffix = internalTags.length ? ' ' + internalTags.join(' ') : '';
+  return { line: prefix + userStripped + tagSuffix + blockSuffix, conflict: false };
 }
